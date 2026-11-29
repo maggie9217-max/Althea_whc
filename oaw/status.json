@@ -1,0 +1,14 @@
+{
+  "ok": false,
+  "steps": {
+    "render": "done",
+    "line_messaging": "@576tmptx",
+    "line_login": "done"
+  },
+  "finished_at": "2026-11-29T06:56:35.565Z",
+  "px": "oa0b954b",
+  "pages_url": "https://maggie9217-max.github.io/Althea_whc/",
+  "project_ref": null,
+  "basic_id": "@576tmptx",
+  "error": "Supabase Token 不能用（HTTP 403：Missing required permission(s): organizations_read）：請到 Supabase 的 Access Tokens 重新產生一組再試一次"
+}
