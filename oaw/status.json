@@ -1,14 +1,26 @@
 {
-  "ok": false,
+  "ok": true,
   "steps": {
     "render": "done",
     "line_messaging": "@576tmptx",
-    "line_login": "done"
+    "line_login": "done",
+    "supabase_project": "ztdombdexcefazurecfa",
+    "database": "done",
+    "liff": "2012853951-AhmvLUhw",
+    "supabase_secrets": "done",
+    "functions": "done",
+    "webhook": {
+      "success": true,
+      "status": 200,
+      "reason": "OK"
+    },
+    "owner_menu": "ready",
+    "liff_config": "done"
   },
-  "finished_at": "2026-11-29T07:03:41.402Z",
+  "finished_at": "2026-11-29T07:08:12.770Z",
   "px": "oa0b954b",
   "pages_url": "https://maggie9217-max.github.io/Althea_whc/",
-  "project_ref": null,
+  "project_ref": "ztdombdexcefazurecfa",
   "basic_id": "@576tmptx",
-  "error": "Supabase Token 不能用（HTTP 403：Missing required permission(s): organizations_read）：請到 Supabase 的 Access Tokens 重新產生一組再試一次"
+  "liff_url": "https://liff.line.me/2012853951-AhmvLUhw"
 }
