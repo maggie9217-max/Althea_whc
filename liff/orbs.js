@@ -1,13 +1,12 @@
-// ?view=orbs — 我的 AI 秘書: three orbs float above the secretary. Each orb is one
-// conversation (the owner's 1:1 chat or a bound group) and holds puzzle pieces. 確認 sends the
+// ?view=orbs — 我的 AI 秘書: three orbs float above the secretary. Each orb serves one or more
+// conversations (the owner's 1:1 chat, bound groups) and holds puzzle pieces. 確認 sends the
 // pieces to the AI, which asks back about anything missing; only a complete orb can be lit.
 import { securityMessage } from './security.js';
 import { fourthOrb } from './outward-orb.js';
-import { addGroupHelp, adjustSheet, doesList, doingCard, faceLabel, realLine, hold, planSheet, tray as trayView, TYPES } from './orb-extra.js';
+import { pico } from './pico.js';
+import { featureBoard, suggestSheet } from './board.js';
+import { adjustSheet, doingCard, hold } from './orb-extra.js';
 
-const MOODS = ['m-hop', 'm-tilt', 'm-spin', 'm-pop', 'm-proud', 'm-shy', 'm-sleep', 'm-step'];
-// Moods that already have a generated expression clip (the rest are added as they are made).
-const CLIPS = { 'm-hop': { src: 'assets/moods/happy.webp', ms: 4050 } };
 const errorText = (code) =>
   ({
     pin_cancelled: '',
@@ -36,12 +35,10 @@ export async function orbsView(h, show, call) {
     return stage.append(h('p', { class: 'sub' }, errorText(e.message)));
   }
   let cur = null,
-    linkFrom = null,
-    pop = null,
-    dirty = false,
-    moodTimer = 0;
+    mascot = null;
   const targets = () => [{ id: 'me', name: '個人對話（我和秘書）' }, ...state.groups.map((g) => ({ id: g.id, name: `群組：${g.name}` }))];
-
+  // Every conversation an orb serves, as short names.
+  const where = (o) => (o.targets ?? [o.target]).map((id) => targets().find((t) => t.id === id)?.name.replace(/^群組：|（.*$/g, '')).filter(Boolean).join('、');
   /* ---------- shared: sheet, busy, server calls ---------- */
   function sheet(title, text, actions, extra = [], center = false) {
     const scrim = h('div', { class: 'scrim' + (center ? ' center' : '') });
@@ -56,7 +53,7 @@ export async function orbsView(h, show, call) {
     );
     scrim.addEventListener('click', (e) => e.target === scrim && scrim.remove());
     stage.append(scrim);
-    const field = scrim.querySelector('textarea,input');
+    const field = scrim.querySelector('textarea,input:not(.late)');
     if (field) setTimeout(() => field.focus(), 50);
   }
   const notice = (title, text) => sheet(title, text, [['知道了', null]], [], true);
@@ -142,51 +139,28 @@ export async function orbsView(h, show, call) {
 
   /* ---------- home ---------- */
   function home() {
-    clearInterval(moodTimer);
     cur = null;
     const orbBox = h('div', { class: 'orbs' });
     state.orbs
       .filter((o) => o.slot <= 3)
       .forEach((o) => {
-        const t = targets().find((t) => t.id === o.target);
         const b = h(
           'button',
           { class: 'orb' + (o.on ? '' : ' off'), type: 'button', 'aria-label': `${o.name}，${o.on ? '已開啟' : '未開啟'}` },
           h('span', { class: 'ball' }),
-          h('span', { class: 'tag' }, o.name + ' ', h('small', {}, o.on ? (t ? t.name.replace(/^群組：|（.*$/g, '') : '') : '未開啟')),
+          h('span', { class: 'tag' }, o.name + ' ', h('small', {}, o.on ? where(o) : '未開啟')),
         );
         const held = hold(b, () => orbSheet(o));
         b.addEventListener('click', () => !held() && board(o));
         orbBox.append(b);
       });
-    orbBox.append(fourthOrb(h, state, notice)); // 領航者版: the owner's 事業官方帳號
-    const img = h('img', { alt: 'AI 秘書', src: 'assets/secretary.png' });
-    // Expression clips (transparent animated WebP) play over the still picture; moods that
-    // have no clip yet use a small CSS move instead.
-    const clip = h('img', { class: 'clip', alt: '', hidden: '' });
-    let clipTimer = 0;
-    const mood = () => {
-      const pick = MOODS[Math.floor(Math.random() * MOODS.length)];
-      clearTimeout(clipTimer);
-      img.className = '';
-      if (CLIPS[pick] && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
-        clip.src = ''; // setting the source again restarts the animation from its first frame
-        clip.src = CLIPS[pick].src;
-        clip.hidden = false;
-        img.style.visibility = 'hidden';
-        clipTimer = setTimeout(() => {
-          clip.hidden = true;
-          img.style.visibility = '';
-        }, CLIPS[pick].ms);
-        return;
-      }
-      clip.hidden = true;
-      img.style.visibility = '';
-      void img.offsetWidth;
-      img.className = pick;
-    };
-    moodTimer = setInterval(mood, 4200);
-    img.addEventListener('click', mood);
+    // 煩惱獸 皮可: grows with use; a tap feeds it or makes it grow (pico.js).
+    mascot?.stop();
+    mascot = pico(ui, state.pico, async (action, extra) => {
+      const r = await call(action, extra);
+      state = { ...state, ...r };
+      return r;
+    });
     const menuBtn = h('button', { class: 'btn3d ghost small', type: 'button' }, '更新 LINE 選單介面');
     menuBtn.addEventListener('click', () => publishMenu(false));
     const more = h('a', { class: 'btn3d ghost small', href: '?view=secretary' }, '更多設定');
@@ -197,20 +171,10 @@ export async function orbsView(h, show, call) {
         { class: 'view' },
         h('h1', {}, '我的 AI 秘書'),
         h('p', { class: 'sub' }, '點光球設定功能，長按可以用說的調整，或開啟、關閉。'),
-        h('div', { class: 'sky' }, orbBox, h('div', { class: 'mascot' }, img, clip)),
-        doingCard(h, state.orbs, (o) => targets().find((t) => t.id === o.target)?.name.replace(/^群組：|（.*$/g, ''), state.real),
-        h(
-          'div',
-          { class: 'menu' },
-          h('p', {}, 'LINE 選單（每顆光球的「顯示介面」變成一顆按鈕，啟動或關閉光球時自動更新）'),
-          h(
-            'div',
-            { class: 'cells' },
-            h('div', { class: 'cell' }, '打開秘書'),
-            state.buttons.map((w) => h('div', { class: 'cell' + (w ? '' : ' empty') }, w || '未設定介面')),
-          ),
-          h('div', { class: 'tools' }, state.plan === 'navigator' ? design : menuBtn, more),
-        ),
+        h('div', { class: 'sky' }, orbBox, mascot.el),
+        doingCard(h, state.orbs, where, state.real),
+        // The LINE menu follows the orbs by itself; what each orb does is listed in the card above.
+        h('div', { class: 'menu' }, h('div', { class: 'tools' }, state.plan === 'navigator' ? design : menuBtn, more, fourthOrb(h, state, notice))), // 事業帳號: kept out of the sky
       ),
     );
   }
@@ -220,271 +184,28 @@ export async function orbsView(h, show, call) {
       if (menuChanged()) await publishMenu(true);
       home();
     };
-    // The owner agreed: place the pieces (unlit), let the AI fill in their settings, then
-    // open the board so they can look, pick the conversation and switch the orb on.
-    const agree = async (plan) => {
-      if (!(await server('orb_apply', { slot: o.slot, orb: o, plan }, '放上拼圖…'))) return;
-      const placed = state.orbs.find((x) => x.slot === o.slot);
-      board(placed);
-      if (placed.target) await check({});
-      else notice('拼圖放好了', '請先在上面選「對話對象」，再按右上角的「確認」。');
+    // 用說的: the AI suggests which features to place and how to set them. Nothing is placed
+    // until the owner agrees; then the board opens with them, unlit, to look over and start.
+    const suggest = async (request) => {
+      const r = await server('orb_suggest', { slot: o.slot, request }, 'AI 規劃中…');
+      if (!r) return;
+      if (!r.features.length) return notice('秘書的建議', r.note || '這個需求用現有的拼圖做不到，可以換個說法，或聯絡服務人員。');
+      suggestSheet(ui, state, r, { agree: () => board(o, r.features), again: () => orbSheet(o) });
     };
-    const offer = (plan, note, base) =>
-      planSheet(ui, base, plan, note, { agree: () => agree(plan), again: () => orbSheet(base) });
-    const has = (plan) => plan && (plan.suggest.length || plan.drop.length || plan.face);
-    adjustSheet(ui, o, {
-      open: () => board(o),
-      toggle,
-      // An orb that is not set up yet: ask what pieces it needs.
-      plan: async (request) => {
-        const r = await server('orb_plan', { slot: o.slot, orb: o, request }, 'AI 規劃中…');
-        if (!r) return;
-        if (has(r.proposal)) return offer(r.proposal, r.note, o);
-        notice('秘書的建議', r.note || '這個需求目前的拼圖做不到，可以聯絡服務人員。');
-      },
-      // A working orb: the AI changes its pieces and layout, and may suggest more pieces.
-      tune: async (request) => {
-        const r = await server('orb_check', { slot: o.slot, orb: o, answers: {}, request }, 'AI 調整中…');
-        if (!r) return;
-        if (menuChanged()) await publishMenu(true);
-        home();
-        const now = state.orbs.find((x) => x.slot === o.slot);
-        if (has(r.proposal)) return offer(r.proposal, r.note, now);
-        notice(r.issues[0] ? 'AI 想確認一下' : '調整好了', r.issues[0]?.text ?? `${r.note || '已經照你說的調整。'}\n\n顯示介面：${faceLabel(now)}`);
-      },
-    });
+    adjustSheet(ui, o, { open: () => board(o), toggle, plan: suggest, tune: suggest });
   }
 
-  /* ---------- board ---------- */
-  function board(o) {
-    clearInterval(moodTimer);
-    cur = structuredClone(o);
-    linkFrom = null;
-    dirty = false;
-    const sel = h('select', { id: 'orb-target' });
-    const fill = () => {
-      sel.replaceChildren(h('option', { value: '' }, '請選擇…'));
-      for (const t of targets()) {
-        const used = state.orbs.some((x) => x.slot !== cur.slot && x.target === t.id);
-        sel.append(h('option', { value: t.id, ...(used ? { disabled: '' } : {}) }, t.name + (used ? '（其他光球使用中）' : '')));
-      }
-      sel.append(h('option', { value: '+' }, '＋ 新增群組…'));
-      sel.value = cur.target;
-    };
-    fill();
-    sel.addEventListener('change', () => {
-      // After the owner bound a group, 「我綁定好了」 reads the list again so it shows up here.
-      if (sel.value === '+') return (sel.value = cur.target), addGroupHelp(ui, window.OAW?.basicId, async () => (await server('orb_list', {}, '讀取群組…')) && fill());
-      cur.target = sel.value;
-      dirty = true;
-    });
-    const back = h('button', { class: 'back', type: 'button', 'aria-label': '返回' }, '←');
-    back.addEventListener('click', async () => {
-      if (dirty) await server('orb_save', { slot: cur.slot, orb: cur }, '儲存中…');
-      // A lit orb whose 顯示介面 changed needs its LINE menu cell redrawn.
+  /* ---------- board: 功能拼圖 (board.js) ---------- */
+  function board(o, suggested) {
+    // The page was updated but the app behind it was not (its update stopped half way).
+    if (!state.boards || !state.catalog) return notice('更新還沒完成', '頁面已經是新版，但秘書的後台還停在舊版，所以光球暫時打不開。請回 Aprico 官方帳號的更新頁再按一次更新；如果顯示金鑰失效，照畫面重新填一次 Supabase 金鑰。原本的功能不受影響。');
+    mascot?.stop();
+    cur = o;
+    featureBoard({ h, stage, sheet, notice, server, targets }, () => state, o.slot, async () => {
       if (menuChanged()) await publishMenu(true);
       home();
-    });
-    const confirm = h('button', { class: 'btn3d small', type: 'button' }, '確認');
-    confirm.addEventListener('click', () => check({}));
-    const tray = trayView(ui, cur, state, {
-      change: () => (dirty = true),
-      add: (type) => {
-        if (type === 'command' && cur.pieces.some((p) => p.type === 'command'))
-          return notice('每顆光球只能有一個「指令」', '一顆光球只需要一個暗號，所以只能放一片「指令」拼圖。');
-        if (cur.pieces.length >= 12) return notice('拼圖太多了', '一顆光球最多放 12 片拼圖。');
-        const n = cur.pieces.length;
-        addPiece(type, '', 0.22 + (n % 3) * 0.28, 0.2 + (Math.floor(n / 3) % 3) * 0.3);
-      },
-    });
-    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    stage.replaceChildren(
-      h(
-        'section',
-        { class: 'view' },
-        h('div', { class: 'bar' }, back, h('h1', {}, cur.name), confirm),
-        h('label', { class: 'target' }, '對話對象', sel),
-        h('div', { id: 'plane' }, svg),
-        h('details', { class: 'does', open: '' }, h('summary', {}, '這顆光球目前會做的事'), h('div', { id: 'does' })),
-        tray,
-      ),
-    );
-    stage.querySelector('#plane').addEventListener('pointerdown', (e) => e.target.id === 'plane' && closePop());
-    plane();
-  }
-  function addPiece(type, text, x, y) {
-    const id = Math.max(0, ...cur.pieces.map((p) => p.id)) + 1;
-    cur.pieces.push({ id, type, text, x, y, params: null });
-    dirty = true;
-    plane();
-    return id;
-  }
-  const closePop = () => (pop?.remove(), (pop = null));
-  function plane() {
-    closePop();
-    const box = stage.querySelector('#plane');
-    box.querySelectorAll('.piece,.empty,.banner').forEach((n) => n.remove());
-    if (!cur.pieces.length) box.append(h('div', { class: 'empty' }, '還沒有拼圖。從下面點一片放上來。'));
-    for (const p of cur.pieces) {
-      const b = h(
-        'button',
-        { class: `piece s-${p.type}` + (p.params ? '' : ' todo') + (linkFrom ? ' linking' : '') + (linkFrom === p ? ' sel' : ''), type: 'button' },
-        TYPES[p.type][0],
-      );
-      b.style.left = p.x * 100 + '%';
-      b.style.top = p.y * 100 + '%';
-      drag(b, p);
-      box.append(b);
-    }
-    if (linkFrom) {
-      const done = h('button', { class: 'btn3d ghost small', type: 'button' }, '完成');
-      done.addEventListener('click', () => ((linkFrom = null), plane()));
-      box.append(h('div', { class: 'banner' }, h('span', {}, `點另一片拼圖，和「${TYPES[linkFrom.type][0]}」連結；再點一次取消連結。`), done));
-    }
-    stage.querySelector('#does')?.replaceChildren(doesList(h, cur, state.real?.[cur.slot]));
-    lines();
-  }
-  function lines() {
-    const box = stage.querySelector('#plane'),
-      r = box.getBoundingClientRect(),
-      svg = box.querySelector('svg');
-    svg.setAttribute('viewBox', `0 0 ${r.width} ${r.height}`);
-    svg.replaceChildren();
-    for (const [a, b] of cur.links) {
-      const p = cur.pieces.find((x) => x.id === a),
-        q = cur.pieces.find((x) => x.id === b);
-      if (!p || !q) continue;
-      const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
-      const set = { x1: p.x * r.width, y1: p.y * r.height, x2: q.x * r.width, y2: q.y * r.height, stroke: '#7C8CF0', 'stroke-width': 5, 'stroke-linecap': 'round', 'stroke-dasharray': '1 11' };
-      for (const [k, v] of Object.entries(set)) line.setAttribute(k, v);
-      svg.append(line);
-    }
-  }
-  function drag(b, p) {
-    let sx = null,
-      sy,
-      moved;
-    b.addEventListener('pointerdown', (e) => ((sx = e.clientX), (sy = e.clientY), (moved = false), b.setPointerCapture(e.pointerId)));
-    b.addEventListener('pointermove', (e) => {
-      if (sx == null || (!moved && Math.hypot(e.clientX - sx, e.clientY - sy) < 8)) return;
-      moved = dirty = true;
-      closePop();
-      const r = stage.querySelector('#plane').getBoundingClientRect();
-      p.x = Math.min(0.9, Math.max(0.1, (e.clientX - r.left) / r.width));
-      p.y = Math.min(0.9, Math.max(0.1, (e.clientY - r.top) / r.height));
-      b.style.left = p.x * 100 + '%';
-      b.style.top = p.y * 100 + '%';
-      lines();
-    });
-    b.addEventListener('pointerup', () => {
-      const tap = sx != null && !moved;
-      sx = null;
-      if (tap) tapPiece(p);
-    });
-    b.addEventListener('pointercancel', () => (sx = null));
-  }
-  function tapPiece(p) {
-    if (linkFrom) {
-      if (linkFrom === p) return;
-      const i = cur.links.findIndex(([a, c]) => (a === p.id && c === linkFrom.id) || (c === p.id && a === linkFrom.id));
-      i >= 0 ? cur.links.splice(i, 1) : cur.links.push([linkFrom.id, p.id]);
-      dirty = true;
-      return plane();
-    }
-    closePop();
-    pop = h('div', { class: 'pop' });
-    pop.style.left = Math.min(78, Math.max(22, p.x * 100)) + '%';
-    pop.style.top = `calc(${p.y * 100}% - 44px)`;
-    if (p.y < 0.28) {
-      pop.style.top = `calc(${p.y * 100}% + 44px)`;
-      pop.style.transform = 'translate(-50%,0)';
-    }
-    const item = (label, fn, cls) => {
-      const x = h('button', { class: cls || '', type: 'button' }, label);
-      x.addEventListener('click', () => (closePop(), fn()));
-      pop.append(x);
-    };
-    item('設定', () => settings(p));
-    item('連結', () => ((linkFrom = p), plane()));
-    item('刪除', () => {
-      cur.pieces = cur.pieces.filter((x) => x !== p);
-      cur.links = cur.links.filter((l) => !l.includes(p.id));
-      dirty = true;
-      plane();
-    }, 'danger');
-    stage.querySelector('#plane').append(pop);
-  }
-  function settings(p) {
-    const ta = h('textarea', { id: 'piece-text', rows: '3', maxlength: '200', placeholder: TYPES[p.type][1] });
-    ta.value = p.text;
-    sheet(`設定「${TYPES[p.type][0]}」`, '用一句話說這片拼圖要做什麼，AI 會幫你轉成設定。', [
-      ['儲存', () => {
-        const v = ta.value.trim();
-        if (v !== p.text) (p.text = v), (p.params = null), (dirty = true);
-        plane();
-      }],
-      ['取消', null, 'ghost'],
-    ], [ta, realLine(h, p, state.real?.[cur.slot])]);
+    }, suggested);
   }
 
-  /* ---------- 確認: local checks and the AI, then 啟動 ---------- */
-  async function check(answers) {
-    closePop();
-    linkFrom = null;
-    const r = await server('orb_check', { slot: cur.slot, orb: cur, answers }, 'AI 整理中…');
-    if (!r) return plane();
-    cur = structuredClone(state.orbs.find((o) => o.slot === cur.slot));
-    dirty = false;
-    plane();
-    const first = r.issues[0];
-    if (!first) return summary(r.note, r.does);
-    const more = r.issues.length > 1 ? `（還有 ${r.issues.length - 1} 項）` : '';
-    const box = h('div', { class: 'issue' }, first.text);
-    const piece = cur.pieces.find((p) => p.id === first.piece);
-    if (piece) {
-      const input = h('input', { id: 'fix-text', maxlength: '120', placeholder: TYPES[piece.type][1] });
-      return sheet('AI 想確認一下 ' + more, null, [
-        ['幫我改好', () => {
-          const v = input.value.trim();
-          if (!v) return;
-          if (first.code === 'no_text') (piece.text = v), check({});
-          else check({ [piece.id]: v });
-        }],
-        ['先不改', null, 'ghost'],
-      ], [box, input], true);
-    }
-    if (first.code === 'no_source')
-      return sheet('AI 想確認一下 ' + more, null, [
-        ['加一片「紀錄」', () => {
-          const id = addPiece('record', '記下這個對話裡的相關內容', 0.5, 0.14);
-          if (cur.pieces[0] && cur.pieces[0].id !== id) cur.links.push([id, cur.pieces[0].id]);
-          check({});
-        }],
-        ['先不加', null, 'ghost'],
-      ], [box], true);
-    sheet('還差一步', null, [['知道了', null]], [box], true);
-  }
-  function summary(note, does = []) {
-    const linked = new Set(cur.links.flat());
-    const alone = cur.pieces.filter((p) => cur.pieces.length > 1 && !linked.has(p.id)).map((p) => TYPES[p.type][0]);
-    // Under each piece: what it will really do, written by the program from its settings.
-    const real = new Map(does.map((d) => [d.id, d.text]));
-    const list = h('ul', {}, cur.pieces.map((p) => h('li', {}, h('b', {}, TYPES[p.type][0]), `：${p.text}`, real.get(p.id) ? h('small', {}, `會做：${real.get(p.id)}`) : null)));
-    // The AI must say what it cannot do; show that part where it cannot be missed.
-    const cannot = /做不到/.test(note || '');
-    const slot = cur.slot;
-    sheet(cannot ? 'AI 整理好了，但有做不到的部分' : 'AI 整理好了', cannot ? null : note || null, [
-      [cur.on ? '更新光球' : '啟動光球', async () => {
-        const r = await server('orb_toggle', { slot, on: true });
-        if (!r) return;
-        if (menuChanged()) await publishMenu(true);
-        home();
-        if (r.timed === false) notice('光球已啟動', '定時功能（定時提醒、統計截止）暫時無法排程，其他功能正常。請稍後再開關一次光球，或聯絡專員。');
-      }],
-      ['再調整', null, 'ghost'],
-    ], [cannot ? h('div', { class: 'issue' }, note) : null, h('div', { class: 'good' }, list), alone.length ? h('p', {}, `「${alone.join('、')}」沒有和其他拼圖連結，會各自獨立運作。`) : null], true);
-  }
-
-  window.addEventListener('resize', () => cur && lines());
   home();
 }

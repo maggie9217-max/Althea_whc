@@ -98,7 +98,7 @@ begin
   end if;
   perform cron.unschedule(jobid) from cron.job where jobname like '__px__-orb-%';
   for j in select * from jsonb_array_elements(jobs) loop
-    if (j->>'name') !~ '^[a-z0-9-]{1,40}$' or (j->>'cron') !~ '^[0-5]?[0-9] ([01]?[0-9]|2[0-3]) \* \* \*$' then
+    if (j->>'name') !~ '^[a-z0-9-]{1,40}$' or (j->>'cron') !~ '^[0-5]?[0-9] ([01]?[0-9]|2[0-3]) \* \* (\*|[0-6](,[0-6]){0,6})$' then
       raise exception 'bad job';
     end if;
     perform cron.schedule('__px__-orb-' || (j->>'name'), j->>'cron',
@@ -165,6 +165,10 @@ alter table public.__px___records add column if not exists source_id text;
 create index if not exists __px___records_source on public.__px___records (source_id, kind, day);
 -- 備註記事「待辦勾選」: a todo the owner ticked off.
 alter table public.__px___records add column if not exists done boolean not null default false;
+-- 行程的地點 (a venue or address in the owner's words); '' when none was said.
+alter table public.__px___records add column if not exists place text not null default '';
+-- 行程的備註 (the rest of what was written for it: who presents, what to bring…); '' when none.
+alter table public.__px___records add column if not exists note text not null default '';
 -- Who said each line (LINE user id), for 統計.
 alter table public.__px___messages add column if not exists sender text;
 create index if not exists __px___messages_source on public.__px___messages (source_id, sent_at);
@@ -318,3 +322,29 @@ grant select, insert, update, delete on public.__px___scratch to service_role;
 
 -- 卜卦拼圖: the owner's hexagram of each day (lines 6-9 and the coins), last 30 days.
 alter table public.__px___owner add column if not exists divine jsonb;
+
+-- 回顧: small daily counters of what the secretary did (how often a reminder was sent or had
+-- nothing to send, a cue word was used, …). Numbers only, no content; kept 100 days.
+create table if not exists public.__px___stats (
+  day date not null,
+  key text not null,
+  n integer not null default 0,
+  primary key (day, key)
+);
+alter table public.__px___stats enable row level security;
+revoke all on public.__px___stats from public, anon, authenticated;
+grant select, insert, update, delete on public.__px___stats to service_role;
+create or replace function public.__px___bump(p_key text)
+returns void language sql security invoker set search_path = '' as $$
+  insert into public.__px___stats (day, key, n)
+  values ((now() at time zone 'Asia/Taipei')::date, left(p_key, 60), 1)
+  on conflict (day, key) do update set n = public.__px___stats.n + 1;
+$$;
+revoke all on function public.__px___bump(text) from public, anon, authenticated;
+grant execute on function public.__px___bump(text) to service_role;
+-- 回顧 settings and progress: { every, day, time, first, last, count }.
+alter table public.__px___owner add column if not exists review jsonb;
+-- 煩惱獸 皮可: the mascot that grows with use { name, stage, talk, rev, floatTalk, floatRev, through, revSeen }.
+alter table public.__px___owner add column if not exists pico jsonb;
+-- 記憶: lasting facts in four topics (主人 plus three the owner names) { topics, items, asks, seq }.
+alter table public.__px___owner add column if not exists memory jsonb;

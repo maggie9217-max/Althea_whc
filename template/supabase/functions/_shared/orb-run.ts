@@ -2,12 +2,19 @@
 // of 回答, what gets recorded, and the timed jobs (定時推播 / 提醒 / 統計截止). Pieces are fixed
 // building blocks with validated params — nothing the owner or a member types is executed.
 import { answerAll, callWord, eventLine, upcomingEvents } from './groups.ts';
-import { orbFor, parseJob, pieceOf, tallyText, tallyTotals, windowStart } from './orb-logic.ts';
+import { mentionRest } from './group-intent.ts';
+import { orbFor, parseJob, pieceOf, pushTwin, tallyText, tallyTotals, windowStart } from './orb-logic.ts';
 import { FACE_NAME, type Orb, type Piece } from './orb-model.ts';
+import { pageOfWord } from './feature-model.ts';
+import { moneyCard } from './money.ts';
+import { nameCall, remindCard } from './call-name.ts';
 import { personaFor } from './persona.ts';
 import { studyJob } from './study.ts';
+import { eventsCard } from './event-card.ts';
+import { dailyCap } from './caps.ts';
 import { noticeCard, quotaCard } from './onboarding.ts';
-import { apricoKey, countToday, db, env, onceToday, saveMessage, T } from './store.ts';
+import { apricoKey, bump, countToday, db, env, onceToday, saveMessage, T } from './store.ts';
+import { K } from './review-model.ts';
 
 type Line = {
   call: (path: string, body?: unknown, method?: string) => Promise<any>;
@@ -144,11 +151,13 @@ export async function orbText(
   const userId: string = event.source.userId ?? '';
   const reply = (m: unknown) => line.reply(event.replyToken, [m]);
   const rid = String(event.webhookEventId ?? `o${Date.now()}`);
-  const command = pieceOf(orb, 'command'),
-    stats = orb.target === 'me' ? null : pieceOf(orb, 'stats'),
+  // 叫名字 in a group: only the owner's call is answered (their own chat is handled in files.ts).
+  if (userId === owner && sourceId !== owner && (await nameCall(text, sourceId, false, () => (orb as Orb & { parts?: Orb[] }).parts ?? [orb], reply, null))) return true;
+  const stats = orb.target === 'me' ? null : pieceOf(orb, 'stats'),
     answer = pieceOf(orb, 'answer');
   const tally = async () => {
-    if ((await countToday(`tally:${sourceId}`, 20)) < 0)
+    await bump(K.tally(orb.slot));
+    if ((await countToday(`tally:${sourceId}`, await dailyCap(20))) < 0)
       return void (await reply(noticeCard('🧾 統計', '今天統計的次數已達上限，明天再試。')));
     const card = await runTally(stats!, sourceId, line, `tally-${rid}`);
     if (card === 'quota') {
@@ -161,15 +170,22 @@ export async function orbText(
   };
   const style = { persona: personaFor(orb, sharedPersona) };
   const focus = String(pieceOf(orb, 'record')?.params?.topic ?? '');
-  // 指令: the cue alone shows this orb's page; the cue followed by a request goes to the AI.
-  if (command && text === command.params!.word) {
+  // 指令: the cue alone shows that orb's own page; the cue followed by a request goes to the AI.
+  // Several orbs may serve this conversation, each with its own cue.
+  const parts: Orb[] = (orb as Orb & { parts?: Orb[] }).parts ?? [orb];
+  // An orb of features has one 指令詞 per feature; an older orb has a single 指令.
+  const cues = parts.flatMap((o) => (o.features ? o.pieces.filter((p) => p.type === 'command' && p.params) : [pieceOf(o, 'command')].filter(Boolean)).map((c) => ({ o, c: c! })));
+  const hit = cues.find((x) => text === x.c.params!.word);
+  if (hit) {
+    const { o, c } = hit;
     const liff = env('LIFF_URL');
-    const page =
-      orb.face && liff
-        ? { label: `打開${FACE_NAME[orb.face]}`, uri: `${liff}?view=show&slot=${orb.slot}` }
-        : undefined;
-    const show = orb.face === 'calendar' ? 'calendar' : orb.face ? 'summary' : String(command.params!.show);
-    if ((orb.face === 'stats' || command.params!.show === 'stats') && stats) await tally();
+    // A feature's word opens that feature's own page of the orb.
+    const tab = o.features ? pageOfWord(o.features, String(c.params!.word)) : null;
+    const page = !liff ? undefined : tab ? { label: `打開${tab.label}`, uri: `${liff}?view=show&slot=${o.slot}&tab=${tab.key}` } : o.face && !o.features ? { label: `打開${FACE_NAME[o.face]}`, uri: `${liff}?view=show&slot=${o.slot}` } : undefined;
+    const show = o.features ? String(c.params!.show) : o.face === 'calendar' ? 'calendar' : o.face ? 'summary' : String(c.params!.show);
+    await bump(K.cue(o.slot));
+    if (o.features && c.params!.show === 'stats' && !stats) await reply(await moneyCard(sourceId, page));
+    else if ((o.face === 'stats' || c.params!.show === 'stats') && stats) await tally();
     else await reply((await viewCard(show, sourceId, false, owner, page))!);
     return true;
   }
@@ -177,14 +193,33 @@ export async function orbText(
     await tally();
     return true;
   }
-  if (command && (await callWord(event, line, owner, sourceId, String(command.params!.word), 30, focus, style)))
-    return true;
+  // In the owner's own chat 「整理」 alone, or with a 指令 word in either order (整理 行事曆), organises
+  // right away: nobody should have to wait for tonight, or remember which word comes first.
+  const word = cues.map((x) => String(x.c.params!.word)).find((w) => text.replace(/\s+/g, '') === `整理${w}`) ?? (text === '整理' ? String(cues[0]?.c.params!.word ?? '秘書') : '');
+  if (word && sourceId === owner && userId === owner) {
+    const now = { ...event, message: { ...event.message, text: `${word} 整理` } };
+    if (await callWord(now, line, owner, sourceId, word, await dailyCap(30), focus, style)) return true;
+  }
+  // The cap is only looked up when a cue was really said (it asks Aprico which plan this is).
+  const said = text.replace(/^[@＠]/, '');
+  // 「@秘書 …」 reaches the first 指令 as if its word had been said.
+  const at = mentionRest(event) !== null;
+  for (const { c } of cues)
+    if ((at || said.startsWith(String(c.params!.word))) && (await callWord(event, line, owner, sourceId, String(c.params!.word), await dailyCap(30), focus, style))) {
+      await bump(K.cue(orb.slot));
+      return true;
+    }
+  // An orb without a 指令 piece still answers when the account itself is mentioned.
+  if (at && !cues.length && (await callWord(event, line, owner, sourceId, '秘書', await dailyCap(30), focus, style))) return true;
   // 回答: every message gets a reply (short unless a question was asked). Capped per day.
   if (answer) {
     // Keep the line first (also in the 1:1 chat, whose usual save is skipped once we answer).
     if (pieceOf(orb, 'record') || stats)
       await saveMessage(sourceId, userId === owner, event.message.text, userId);
-    if (await answerAll(event, line, owner, sourceId, 60, { ...style, brief: true })) return true;
+    if (await answerAll(event, line, owner, sourceId, await dailyCap(60), { ...style, brief: true })) {
+      await bump(K.answer(orb.slot));
+      return true;
+    }
   }
   // Groups: keep the line when this orb records or counts. (The 1:1 chat saves in the webhook.)
   if (orb.target !== 'me' && (pieceOf(orb, 'record') || stats))
@@ -198,29 +233,43 @@ export async function runJob(name: string, orbs: Orb[], owner: string, line: Lin
   if (!job || job.kind === 'digest') return 'unknown';
   const orb = orbs.find((o) => o.slot === job.slot && o.on);
   if (job.kind === 'studyq' || job.kind === 'studyr') {
-    const on = orb?.target === 'me' && orb.pieces.some((p) => p.id === job.piece && p.type === 'study' && p.params);
-    return on && owner ? studyJob(job.kind, owner, line) : 'gone';
+    const on = orb?.targets.includes('me') && orb.pieces.some((p) => p.id === job.piece && p.type === 'study' && p.params);
+    return on && owner ? studyJob(job.kind, owner, line, orb!.pieces.find((p) => p.id === job.piece)?.params?.focus === true) : 'gone';
   }
   const piece = orb?.pieces.find((p) => p.id === job.piece && p.type === job.kind && p.params);
   if (!orb || !piece || !owner) return 'gone';
-  const to = orb.target === 'me' ? owner : orb.target;
+  // An orb may serve several conversations: the piece runs once in each, and one failing
+  // conversation does not stop the others. 統計 only exists in groups.
+  // The same reminder held by an earlier orb for a conversation is sent there only once.
+  const targets = orb.targets.filter((t) => (job.kind !== 'stats' || t !== 'me') && !pushTwin(orbs, orb, piece, t));
+  const results: string[] = [];
+  for (const [i, t] of targets.entries())
+    results.push(await jobIn(job.kind, orb, piece, t === 'me' ? owner : t, i ? `-${i}` : '', owner, line).catch(() => 'failed'));
+  // 回顧 counts how often a reminder went out, and how often it had nothing to send.
+  if (job.kind === 'push' && results.length) await bump(results.includes('sent') ? K.sent(orb.slot, piece.id) : K.quiet(orb.slot, piece.id));
+  return results.find((r) => r === 'sent') ?? results[0] ?? 'gone';
+}
+
+/** One timed piece in one conversation (`to` = a group id, or the owner's user id). */
+async function jobIn(kind: 'push' | 'stats', orb: Orb, piece: Piece, to: string, n: string, owner: string, line: Line) {
+  const job = { kind };
   const p = piece.params as any;
   if (job.kind === 'stats') {
-    const card = await runTally(piece, to, line, `tally-close-${taipeiDay()}-${orb.slot}-${piece.id}`);
+    const card = await runTally(piece, to, line, `tally-close-${taipeiDay()}-${orb.slot}-${piece.id}${n}`);
     if (!card || card === 'quota') return 'tally_failed';
     await line.push(owner, [noticeCard('⏰ 統計已截止', '以下是截止時的結果。'), card]);
     return 'sent';
   }
   // 定時提醒 with a fixed sentence: sent as it is, no AI and no quota.
   if (job.kind === 'push' && p.say) {
-    await line.push(to, [noticeCard('⏰ 提醒', String(p.say))]);
+    await line.push(to, [remindCard(String(p.say), orb.slot, piece.id)]);
     return 'sent';
   }
   if (job.kind === 'push' && p.day) {
     const day = taipeiDay(p.day === 'tomorrow' ? 1 : 0);
     const { data } = await db
       .from(T('records'))
-      .select('day,time,title')
+      .select('day,time,title,place')
       .eq('kind', 'event')
       .eq('source_id', to)
       .eq('day', day)
@@ -228,15 +277,14 @@ export async function runJob(name: string, orbs: Orb[], owner: string, line: Lin
       .limit(20);
     if (!data?.length) return 'nothing';
     const label = p.day === 'tomorrow' ? '明天' : '今天';
-    await line.push(to, [
-      noticeCard(`⏰ ${label}的行程`, data.map((e: any) => `${e.time} ${e.title}`.trim()).join('\n')),
-    ]);
+    // Events with a place carry a link that opens the map.
+    await line.push(to, [eventsCard(`⏰ ${label}的行程`, data)]);
     return 'sent';
   }
   const stats = pieceOf(orb, 'stats');
   const card =
-    p.show === 'stats' && stats && orb.target !== 'me'
-      ? await runTally(stats, to, line, `tally-push-${taipeiDay()}-${orb.slot}-${piece.id}`)
+    p.show === 'stats' && stats && to !== owner
+      ? await runTally(stats, to, line, `tally-push-${taipeiDay()}-${orb.slot}-${piece.id}${n}`)
       : await viewCard(p.show === 'stats' ? 'summary' : p.show, to, true, owner);
   // A timed push with nothing to show stays silent instead of sending an empty card every day.
   if (!card) return 'nothing';

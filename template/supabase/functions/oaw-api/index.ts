@@ -5,6 +5,7 @@ import { lineClient, statelessToken, verifyIdToken } from '../_shared/line.ts';
 import {
   apricoKey,
   env,
+  IMAGE_BASE,
   loadConfig,
   member,
   ownerId,
@@ -18,6 +19,7 @@ import { healthAction } from '../_shared/health-api.ts';
 import { privateSecretary, guardOwner, pinStatus, setPin, verifyPin } from '../_shared/guard.ts';
 import { applyProposal } from '../_shared/owner-settings.ts';
 import { groupAction } from '../_shared/groups.ts';
+import { memoryAction } from '../_shared/memory.ts';
 import { loadOrbs, orbAction } from '../_shared/orbs.ts';
 import { showData } from '../_shared/show.ts';
 import { orbMenu } from '../_shared/orb-model.ts';
@@ -28,7 +30,8 @@ import { dailyAction } from '../_shared/daily.ts';
 import { fitResult } from '../_shared/fit.ts';
 import { divineAction } from '../_shared/divine.ts';
 import { studyEdit, studyView } from '../_shared/study.ts';
-import { decodeJpeg, designChat, designOpen, designUpload, jpegSize } from '../_shared/design.ts';
+import { quizAction } from '../_shared/study-focus.ts';
+import { decodeJpeg, designChat, designImage, designOpen, designUpload, jpegSize } from '../_shared/design.ts';
 import { validateConfig } from '../_shared/logic.ts';
 import { db, T } from '../_shared/store.ts';
 import { acceptLink, aprLink, createLink, listLinks, pullInbox } from '../_shared/links.ts';
@@ -133,7 +136,7 @@ Deno.serve(async (req) => {
     const since = new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10);
     const { data } = await db
       .from(T('records'))
-      .select('id,day,time,title')
+      .select('id,day,time,title,place,note')
       .eq('kind', 'event')
       .gte('day', since)
       .order('day', { ascending: true })
@@ -200,7 +203,7 @@ Deno.serve(async (req) => {
       const outward = isOwner && (await isOutward());
       // 格子功能 (事業官方帳號): which cells open the booking form or 今日卜卦.
       const extra = await publicFeatures();
-      return respond({ config: publicConfig(config), member: card, isOwner, ...(outward ? { outward } : {}), ...(extra ?? {}) });
+      return respond({ config: publicConfig(config), member: card, isOwner, imageBase: IMAGE_BASE, ...(outward ? { outward } : {}), ...(extra ?? {}) });
     }
     // Owner PIN and pending proposal (applied here after the PIN when one is set).
     if (typeof body.action === 'string' && body.action.startsWith('pin_')) {
@@ -233,15 +236,15 @@ Deno.serve(async (req) => {
       const line = lineClient(await statelessToken(env('LINE_MSG_ID'), env('LINE_MSG_SECRET')));
       return respond(await showData(orb, user.sub, line, body, `show-${crypto.randomUUID()}`));
     }
-    if (['orb_list', 'orb_save', 'orb_check', 'orb_toggle', 'orb_persona', 'orb_plan', 'orb_apply'].includes(body.action)) {
+    if (['orb_list', 'orb_save', 'orb_features', 'orb_free', 'orb_suggest', 'orb_check', 'orb_toggle', 'orb_persona', 'orb_plan', 'orb_apply', 'orb_template', 'pico_eat', 'pico_evolve', 'pico_name'].includes(body.action)) {
       if (!isOwner) return respond({ error: 'owner_only' }, 403);
-      await guardOwner(user.sub, body.action !== 'orb_list');
+      await guardOwner(user.sub, body.action !== 'orb_list' && !body.action.startsWith('pico_')); // tapping the mascot never asks for the PIN
       const out = await orbAction(body.action, body, `orb-${crypto.randomUUID()}`);
       if (body.action !== 'orb_list') return respond(out);
       const q = await quota();
       return respond({ ...out, plan: q.plan ?? 'secretary', navigatorMember: q.navigatorMember === true });
     }
-    if (['design_open', 'design_chat', 'design_upload', 'design_apply'].includes(body.action)) {
+    if (['design_open', 'design_chat', 'design_upload', 'design_apply', 'design_image'].includes(body.action)) {
       // 領航者版 only. Drafting needs an unlocked owner; going live needs the PIN.
       if (!isOwner) return respond({ error: 'owner_only' }, 403);
       await guardOwner(user.sub, body.action === 'design_apply');
@@ -250,6 +253,7 @@ Deno.serve(async (req) => {
       if (body.action === 'design_chat')
         return respond(await designChat(body.request, body.config));
       if (body.action === 'design_upload') return respond(await designUpload(body.image));
+      if (body.action === 'design_image') return respond(await designImage(body));
       const next = validateConfig(body.config);
       // A menu with photos is sent as JPEG so it stays under LINE's 1 MB limit.
       const jpeg = body.type === 'jpeg';
@@ -267,10 +271,10 @@ Deno.serve(async (req) => {
       await line.call(`/v2/bot/user/${user.sub}/richmenu`, undefined, 'DELETE').catch(() => null);
       return respond({ ok: true, richMenuId: id });
     }
-    if (body.action === 'cal_month' || body.action === 'cal_delete') {
+    if (['cal_month', 'cal_delete', 'cal_add', 'cal_edit'].includes(body.action)) {
       if (!isOwner) return respond({ error: 'owner_only' }, 403);
       // Looking needs an unlocked owner; removing an entry needs the PIN.
-      await guardOwner(user.sub, body.action === 'cal_delete');
+      await guardOwner(user.sub, body.action !== 'cal_month');
       return respond(await calendarAction(body.action, body));
     }
     if (body.action === 'orb_menu_publish') {
@@ -290,6 +294,12 @@ Deno.serve(async (req) => {
       );
       if (!mine) await line.call(`/v2/bot/user/${user.sub}/richmenu`, undefined, 'DELETE').catch(() => null);
       return respond({ ok: true, richMenuId: id });
+    }
+    if (['quiz_state', 'quiz_start', 'quiz_away', 'quiz_answer'].includes(body.action)) {
+      // 專注模式: the quiz page. Looking and answering need an unlocked owner, never the PIN.
+      if (!isOwner) return respond({ error: 'owner_only' }, 403);
+      await guardOwner(user.sub, false);
+      return respond(await quizAction(body.action, body));
     }
     if (['study_view', 'study_delete', 'study_flag'].includes(body.action)) {
       if (!isOwner) return respond({ error: 'owner_only' }, 403);
@@ -365,6 +375,11 @@ Deno.serve(async (req) => {
         await db.from(T('owner')).update({ ics_token: token }).eq('id', 1);
       }
       return respond(icsLinks(`${Deno.env.get('SUPABASE_URL')}/functions/v1/${PX}-api?ics=${token}`));
+    }
+    if (['memory_get', 'memory_topics', 'memory_forget', 'memory_answer'].includes(body.action)) {
+      if (!isOwner) return respond({ error: 'owner_only' }, 403);
+      await guardOwner(user.sub, body.action !== 'memory_get');
+      return respond(await memoryAction(body.action, body));
     }
     if (['group_list', 'group_save', 'group_unbind'].includes(body.action)) {
       if (!isOwner) return respond({ error: 'owner_only' }, 403);

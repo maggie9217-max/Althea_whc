@@ -8,6 +8,8 @@ import { fitPurge } from '../_shared/fit.ts';
 import { lineClient, statelessToken } from '../_shared/line.ts';
 import { digestCard, digestKey, digestRows, mergeDigests } from '../_shared/digest.ts';
 import { aprDigest, fmt } from '../_shared/groups.ts';
+import { digestMemory, keepFacts } from '../_shared/memory.ts';
+import { namesOf, notesWho, speakerLabels, stampTodos } from '../_shared/who-asked.ts';
 import { sha256Hex } from '../_shared/logic.ts';
 import { noticeCard, quotaCard } from '../_shared/onboarding.ts';
 import { autoSend } from '../_shared/links.ts';
@@ -16,6 +18,8 @@ import { organiseHold, runMorning, runNight } from '../_shared/daily.ts';
 import { outwardDigest } from '../_shared/outward.ts';
 import { orbClaims, orbFor, pieceOf } from '../_shared/orb-logic.ts';
 import { runJob } from '../_shared/orb-run.ts';
+import { updateNotice } from '../_shared/update-notice.ts';
+import { reviewJob } from '../_shared/review.ts';
 import {
   apricoKey,
   db,
@@ -58,15 +62,18 @@ async function organise(owner: string, line: ReturnType<typeof lineClient>) {
   for (const src of (await pendingSources()).slice(0, 8)) {
     const target = src === owner ? 'me' : src;
     const orb = orbFor(orbs, target);
-    if (orbClaims(orbs, target) && !pieceOf(orb, 'organize')) continue;
+    if (orbClaims(orbs, target) && !pieceOf(orb, 'record')) continue;
     const msgs = await pendingMessages(9000, src);
     if (!msgs.length) continue;
-    const { status, digest } = await aprDigest(
+    // 誰交辦的: speakers go as labels; the names are put back after the answer.
+    const who = src !== owner && notesWho(orbs, src) ? speakerLabels(msgs) : null;
+    const { status, digest: got } = await aprDigest(
       `digest-${today}-${src.slice(-10)}-${msgs[0].id}`,
-      msgs.map((m) => ({ at: fmt(m.sent_at), who: m.is_owner ? 'owner' : 'friend', text: m.text })),
+      msgs.map((m) => ({ at: fmt(m.sent_at), who: m.is_owner ? 'owner' : 'friend', text: m.text, ...(who && m.sender ? { as: who.get(m.sender) } : {}) })),
       String(pieceOf(orb, 'record')?.params?.topic ?? ''),
       // 整理分類: the owner's wish for how things are sorted.
-      String(pieceOf(orb, 'organize')?.params?.how ?? ''),
+      String(pieceOf(orb, 'record')?.params?.how ?? ''),
+      await digestMemory(src === owner),
     );
     if (status === 402) {
       if (await onceToday('quota'))
@@ -76,10 +83,13 @@ async function organise(owner: string, line: ReturnType<typeof lineClient>) {
         ]);
       break;
     }
-    if (!digest) continue;
+    if (!got) continue;
+    const digest = who ? stampTodos(got, await namesOf((path, body, method) => line.call(path, body, method), src, who, owner, got)) : got;
     const rows = digestRows(digest, src);
     await saveRecords(rows);
     await markProcessed(msgs.map((m) => m.id));
+    const ask = await keepFacts(digest).catch(() => null);
+    if (ask) await line.push(owner, [ask]).catch(() => {});
     count += msgs.length;
     records += rows.length;
     // A chat whose orb has its own 定時推播 announces itself; the others go on tonight's card.
@@ -117,11 +127,14 @@ Deno.serve(async (req) => {
   const line = lineClient(await statelessToken(env('LINE_MSG_ID'), secret));
   // 領航者版 事業官方帳號: tonight's customer summary, sent to the owner's secretary account.
   if (job === 'outward') return json({ job, result: await outwardDigest().catch(() => 'failed') });
+  if (job === 'review') return json({ job, result: await reviewJob(owner, line).catch(() => 'failed') });
   if (job === 'morning') return json({ job, result: await runMorning(owner, line).catch(() => 'failed') });
   if (job === 'night') return json({ job, result: await runNight(owner, line).catch(() => 'failed') });
-  if (job === 'digest') {
+  if (/^digest[23]?$/.test(job)) {
     // An app updated from an older version gets its 每日關心 jobs registered here, once a day.
     if (tick && (await onceToday('cron-sync'))) await syncCron(await loadOrbs()).catch(() => false);
+    // A new release: tell the owner once (the card opens the update page; nothing updates by itself).
+    await updateNotice(owner, line).catch(() => 'failed');
     const hold = await organiseHold().catch(() => '');
     return json(hold ? { skipped: hold } : await organise(owner, line));
   }

@@ -1,13 +1,15 @@
-// 光球 (orbs): each orb is one conversation — the owner's 1:1 chat ('me') or one bound group —
-// and holds puzzle pieces (fixed building blocks). The owner describes each piece in plain
+// 光球 (orbs): each orb serves one or more conversations — the owner's 1:1 chat ('me') and/or
+// bound groups — and a conversation may be served by several orbs. An orb holds puzzle pieces (fixed building blocks). The owner describes each piece in plain
 // words; Aprico's AI turns the words into `params` (never code). This file is pure: shapes,
 // validation, the default orb, local checks and the menu buttons. Testable with Node.
+import { cleanFeatures, pagesOf, type Feature } from './feature-model.ts';
 
-export const PIECE_TYPES = ['record', 'organize', 'command', 'push', 'stats', 'announce', 'answer', 'study', 'divine'] as const;
+// 'record' is 「記錄整理」: what to keep and how the nightly run files it. Until 2026.12.29 these
+// were two pieces (record + organize); mergeOrganize() folds saved ones together.
+export const PIECE_TYPES = ['record', 'command', 'push', 'stats', 'announce', 'answer', 'study', 'divine'] as const;
 export type PieceType = (typeof PIECE_TYPES)[number];
 export const PIECE_NAME: Record<PieceType, string> = {
-  record: '紀錄',
-  organize: '整理',
+  record: '記錄整理',
   command: '指令',
   push: '定時提醒',
   stats: '統計',
@@ -47,12 +49,16 @@ export type Orb = {
   slot: number; // 1–3 are the owner's; 4 is a hidden orb received from a 領航者 account
   name: string;
   on: boolean;
-  target: string; // '' | 'me' | LINE group id
+  targets: string[]; // the conversations it serves: 'me' and/or LINE group ids
+  target: string; // targets[0] or '' (kept for pages and data from before several were allowed)
   face: Face | ''; // 顯示介面; '' = none chosen yet (the menu cell shows 未設定介面)
   template: string; // a layout of `face`
   persona: string; // this conversation's own 性格; '' = use the shared one
   pieces: Piece[];
   links: [number, number][];
+  // 功能拼圖 (since 2027.02): what the owner placed; `pieces` are made from them. Absent on an
+  // orb saved before, which keeps running on its own pieces until the owner saves it again.
+  features?: Feature[];
 };
 
 const str = (v: unknown, max: number) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
@@ -67,11 +73,10 @@ export function cleanParams(type: PieceType, p: any): Record<string, unknown> | 
   if (!p || typeof p !== 'object') return null;
   switch (type) {
     case 'record':
-      return { topic: str(p.topic, 60) }; // '' = keep everything
-    case 'organize':
-      // how: the owner's wish for sorting, passed to the nightly run (it still files things
-      // as events, expenses, todos and life notes).
-      return { as: pick(p.as, VIEWS, 'summary'), how: str(p.how, 80) };
+      // topic: what to keep ('' = everything). how: the owner's wish for sorting, passed to
+      // the nightly run (it still files things as events, expenses, todos and life notes).
+      // time: when the nightly run starts ('' = the usual time, just before 21:00).
+      return { topic: str(p.topic, 60), as: pick(p.as, VIEWS, 'summary'), how: str(p.how, 80), time: hhmm(p.time) };
     case 'command': {
       // The owner's cue: the word alone shows this orb's page; the word followed by a
       // request hands that request to the AI.
@@ -88,6 +93,9 @@ export function cleanParams(type: PieceType, p: any): Record<string, unknown> | 
             show: pick(p.show, VIEWS, 'calendar'),
             day: pick(p.day, ['', 'today', 'tomorrow'] as const, ''),
             say: str(p.say, 200),
+            // 固定提醒: which days ('' = every day), and the line said when 收到了 is pressed.
+            days: pick(p.days, ['', 'weekdays', 'weekend'] as const, ''),
+            cheer: str(p.cheer, 60),
           }
         : null;
     }
@@ -122,7 +130,8 @@ export function cleanParams(type: PieceType, p: any): Record<string, unknown> | 
       return {}; // replies to every message in this conversation
     case 'study':
       // Evening quiz and next-morning review of the material the owner uploads.
-      return { time: hhmm(p.time) || '21:00', review: hhmm(p.review) || '07:30' };
+      // focus: 專注模式, the quiz is taken on a page that adds questions when it is left.
+      return { time: hhmm(p.time) || '21:00', review: hhmm(p.review) || '07:30', focus: p.focus === true };
     case 'divine':
       return {}; // 今日一卦 has no settings
   }
@@ -140,12 +149,39 @@ function upgradePiece(p: any) {
   return p;
 }
 
+/**
+ * 記錄 and 整理分類 became one piece. A saved 整理 piece is folded into the orb's 記錄 piece: its
+ * sorting wish and time move over, the words are joined, and its links move to the 記錄 piece.
+ * An orb that only had 整理 keeps it as a 記錄整理 piece that keeps everything.
+ */
+export function mergeOrganize(raw: any[], rawLinks: any[]): { pieces: any[]; links: any[] } {
+  const org = raw.filter((p) => p?.type === 'organize');
+  if (!org.length) return { pieces: raw, links: rawLinks };
+  const o = org[0];
+  const sort = { as: o.params?.as, how: o.params?.how, time: o.params?.time };
+  let rec = raw.find((p) => p?.type === 'record');
+  const join = (a: unknown, b: unknown) => [a, b].map((t) => (typeof t === 'string' ? t.trim() : '')).filter(Boolean).join('；').slice(0, 200);
+  if (rec) rec = { ...rec, text: join(rec.text, o.text), params: rec.params ? { ...rec.params, ...(o.params ? sort : {}) } : null };
+  else rec = { ...o, type: 'record', params: o.params ? { topic: '', ...sort } : null };
+  const gone = new Set(org.map((p) => p.id));
+  const to = (id: unknown) => (gone.has(id as number) ? rec.id : id);
+  return {
+    pieces: raw.filter((p) => p?.type !== 'organize' || p === o).map((p) => (p === o || p?.id === rec.id ? rec : p)).filter((p, i, all) => all.indexOf(p) === i),
+    links: (Array.isArray(rawLinks) ? rawLinks : []).map((l) => (Array.isArray(l) ? [to(l[0]), to(l[1])] : l)),
+  };
+}
+
 /** Validate an orb coming from the page or the database. Throws `orb_invalid`. */
 export function cleanOrb(v: any, slot: number, groups: string[]): Orb {
   if (!v || typeof v !== 'object') throw Error('orb_invalid');
-  const target = v.target === 'me' || groups.includes(v.target) ? v.target : '';
+  // A page from before several were allowed only changes `target`: when the two disagree, it wins.
+  const many = Array.isArray(v.targets) && (v.target === undefined || v.target === (v.targets[0] ?? ''));
+  const targets = [...new Set<string>(many ? v.targets : [v.target])]
+    .filter((t) => t === 'me' || groups.includes(t))
+    .slice(0, 8);
   const seen = new Set<number>();
-  const pieces: Piece[] = (Array.isArray(v.pieces) ? v.pieces : []).slice(0, 12).flatMap((raw: any) => {
+  const merged = mergeOrganize((Array.isArray(v.pieces) ? v.pieces : []).slice(0, 12), v.links);
+  const pieces: Piece[] = merged.pieces.flatMap((raw: any) => {
     const p = upgradePiece(raw);
     if (!PIECE_TYPES.includes(p?.type) || !Number.isInteger(p?.id) || p.id < 1 || seen.has(p.id))
       return [];
@@ -161,27 +197,31 @@ export function cleanOrb(v: any, slot: number, groups: string[]): Orb {
       },
     ];
   });
-  if (pieces.filter((p) => p.type === 'command').length > 1) throw Error('orb_one_command');
+  // An orb of features has one 指令詞 per feature; an older orb takes a single 指令.
+  const features = Array.isArray(v.features) ? cleanFeatures(v.features) : null;
+  if (!features && pieces.filter((p) => p.type === 'command').length > 1) throw Error('orb_one_command');
   const links: [number, number][] = [];
-  for (const l of Array.isArray(v.links) ? v.links : []) {
+  for (const l of Array.isArray(merged.links) ? merged.links : []) {
     const [a, b] = Array.isArray(l) ? l : [];
     if (a !== b && seen.has(a) && seen.has(b) && !links.some(([c, d]) => (c === a && d === b) || (c === b && d === a)))
       links.push([a, b]);
   }
   // Orbs saved before 顯示介面 existed: the default orb was a calendar.
-  const face = v.face === undefined && pieces.some((p) => p.type === 'organize' && p.params?.as === 'calendar')
+  const face = v.face === undefined && pieces.some((p) => p.type === 'record' && p.params?.as === 'calendar')
     ? 'calendar'
     : cleanFace(v.face);
   return {
     slot,
     name: str(v.name, 12) || `光球 ${slot}`,
     on: v.on === true,
-    target,
+    targets,
+    target: targets[0] ?? '',
     face,
     template: cleanTemplate(face, v.template),
     persona: str(v.persona, PERSONA_MAX),
     pieces,
     links: links.slice(0, 40),
+    ...(features ? { features } : {}),
   };
 }
 
@@ -197,7 +237,7 @@ export function cleanPlan(v: any, orb: Orb): Plan {
       const text = str(s?.text, 200);
       if (!PIECE_TYPES.includes(s?.type) || !text) return [];
       // 統計 and 公告 only make sense in a group; an orb takes one 指令.
-      if (orb.target === 'me' && (s.type === 'stats' || s.type === 'announce')) return [];
+      if (orb.targets.length && !hasGroup(orb) && GROUP_ONLY.includes(s.type)) return [];
       if (s.type === 'command') {
         if (command) return [];
         command = true;
@@ -238,26 +278,25 @@ export function defaultOrbs(): Orb[] {
       slot: 1,
       name: '光球 1',
       on: true,
+      targets: ['me'],
       target: 'me',
       face: 'calendar',
       template: 'month',
       persona: '',
       pieces: [
-        P(1, 'record', '記下跟行程有關的內容', 0.2, 0.2, { topic: '行程' }),
-        P(2, 'organize', '做成行事曆放在介面', 0.68, 0.2, { as: 'calendar' }),
+        P(1, 'record', '記下跟行程有關的內容，做成行事曆放在介面', 0.44, 0.2, { topic: '行程', as: 'calendar', how: '', time: '' }),
         P(3, 'command', '輸入「行事曆」就跳出行事曆', 0.44, 0.5, { word: '行事曆', show: 'calendar' }),
         P(4, 'push', '每天 21:00 推播行事曆', 0.2, 0.8, { time: '21:00', show: 'calendar', day: '' }),
         P(5, 'push', '早上 07:00 提醒當日行程', 0.7, 0.8, { time: '07:00', show: 'calendar', day: 'today' }),
       ],
       links: [
-        [1, 2],
-        [2, 3],
+        [1, 3],
         [3, 4],
         [4, 5],
       ],
     },
-    { slot: 2, name: '光球 2', on: false, target: '', face: '', template: '', persona: '', pieces: [], links: [] },
-    { slot: 3, name: '光球 3', on: false, target: '', face: '', template: '', persona: '', pieces: [], links: [] },
+    { slot: 2, name: '光球 2', on: false, targets: [], target: '', face: '', template: '', persona: '', pieces: [], links: [] },
+    { slot: 3, name: '光球 3', on: false, targets: [], target: '', face: '', template: '', persona: '', pieces: [], links: [] },
   ];
 }
 
@@ -270,9 +309,7 @@ export function explainPiece(p: Piece, orb: Pick<Orb, 'target' | 'face'>): strin
   if (!p.params) return '還沒有設定完成。';
   switch (p.type) {
     case 'record':
-      return v.topic ? `只記下和「${v.topic}」有關的內容。` : '記下這個對話裡的所有文字訊息。';
-    case 'organize':
-      return `每晚 9 點整理成行程、記帳、待辦、生活四類${v.how ? `，並參考你的分類方式「${v.how}」` : ''}。`;
+      return `${v.topic ? `只記下和「${v.topic}」有關的內容` : '記下這個對話裡的所有文字訊息'}，每晚 ${v.time || '9 點'}整理成行程、記帳、待辦、生活四類${v.how ? `，並參考你的分類方式「${v.how}」` : ''}。`;
     case 'command':
       return `只說「${v.word}」會顯示這顆光球的介面；「${v.word}」後面接問題，AI 會回答（還不能代你新增或修改資料）。`;
     case 'push':
@@ -301,24 +338,30 @@ export function explainPiece(p: Piece, orb: Pick<Orb, 'target' | 'face'>): strin
   }
 }
 
+/** 統計 and 公告 only run in groups; 學習 and 卜卦 only in the owner's own chat. */
+export const GROUP_ONLY: PieceType[] = ['stats', 'announce'];
+export const ME_ONLY: PieceType[] = ['study', 'divine'];
+export const hasGroup = (orb: Pick<Orb, 'targets'>) => orb.targets.some((t) => t !== 'me');
+
 export type Issue = { piece: number | null; code: string; text: string };
 
 /** Checks that need no AI. An orb can only be lit when this returns []. */
 export function localIssues(orb: Orb, others: Orb[]): Issue[] {
   const out: Issue[] = [];
-  if (!orb.target) out.push({ piece: null, code: 'target', text: '這顆光球要用在哪個對話？請先選「對話對象」。' });
-  else if (others.some((o) => o.slot !== orb.slot && o.target === orb.target))
-    out.push({ piece: null, code: 'target_used', text: '這個對話已經被另一顆光球使用，一個對話只能對應一顆光球。' });
+  if (!orb.targets.length) out.push({ piece: null, code: 'target', text: '這顆光球要用在哪個對話？請先選「對話對象」。' });
   if (!orb.pieces.length) out.push({ piece: null, code: 'empty', text: '平面上還沒有拼圖，請先放一片上來。' });
   for (const p of orb.pieces)
     if (!p.text) out.push({ piece: p.id, code: 'no_text', text: `「${PIECE_NAME[p.type]}」還沒有設定內容。你想讓它做什麼？` });
-  const needs = orb.pieces.some((p) => ['organize', 'push'].includes(p.type));
+  // A 定時提醒 that sends a fixed sentence reads no records, so it needs no source. Until the
+  // AI has read a new reminder's words nobody knows which kind it is; it is checked again after.
+  const needs = orb.pieces.some((p) => p.type === 'push' && p.params && !p.params.say);
   if (needs && !orb.pieces.some((p) => p.type === 'record' || p.type === 'stats'))
-    out.push({ piece: null, code: 'no_source', text: '整理和定時提醒都需要資料來源，但這裡沒有「紀錄」拼圖。' });
-  if (orb.target === 'me' && orb.pieces.some((p) => p.type === 'announce' || p.type === 'stats'))
-    out.push({ piece: null, code: 'group_only', text: '「公告」和「統計」要用在群組，請把對話對象改成群組。' });
-  if (orb.target && orb.target !== 'me' && orb.pieces.some((p) => p.type === 'study' || p.type === 'divine'))
-    out.push({ piece: null, code: 'me_only', text: '「學習」和「卜卦」目前只能用在你自己的個人對話，請把對話對象改成個人對話。' });
+    out.push({ piece: null, code: 'no_source', text: '傳記錄內容的定時提醒需要資料來源，但這裡沒有「記錄整理」拼圖。' });
+  // A piece that fits none of the chosen conversations would never run.
+  if (orb.targets.length && !hasGroup(orb) && orb.pieces.some((p) => GROUP_ONLY.includes(p.type)))
+    out.push({ piece: null, code: 'group_only', text: '「公告」和「統計」只在群組運作，請在對話對象加上一個群組。' });
+  if (orb.targets.length && !orb.targets.includes('me') && orb.pieces.some((p) => ME_ONLY.includes(p.type)))
+    out.push({ piece: null, code: 'me_only', text: '「學習」和「卜卦」只在你自己的個人對話運作，請在對話對象加上個人對話。' });
   return out;
 }
 
@@ -330,6 +373,8 @@ export const orbReady = (orb: Orb, others: Orb[]) =>
 export function menuButtons(orbs: Orb[]) {
   return [1, 2, 3].map((slot) => {
     const orb = orbs.find((o) => o.slot === slot && o.on);
+    // An orb of features without a page still gets a button: it lists the orb's 指令 in the chat.
+    if (orb?.features) return pagesOf(orb.features)[0]?.label ?? '指令';
     return orb?.face ? FACE_NAME[orb.face] : '';
   });
 }
@@ -354,7 +399,9 @@ export function orbMenu(orbs: Orb[], px: string, liffUrl: string) {
     open,
     ...menuButtons(orbs).map((label, i) =>
       label
-        ? { type: 'uri', label, uri: `${liffUrl}?view=show&slot=${i + 1}` }
+        ? label === '指令' && orbs.find((o) => o.slot === i + 1)?.features
+          ? { type: 'message', label, text: `光球 ${i + 1}` }
+          : { type: 'uri', label, uri: `${liffUrl}?view=show&slot=${i + 1}` }
         : { type: 'uri', label: '未設定介面', uri: `${liffUrl}?view=orbs` },
     ),
   ];

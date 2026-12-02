@@ -1,9 +1,10 @@
 // Parts of the orb page that are not the plane itself: the piece catalogue with its plain-word
 // explanations, the tray (顯示介面 / 運行拼圖 / 秘書性格), adding a group, and 調整設定.
 export const TYPES = {
-  record: ['記錄', '例如：記下跟行程有關的內容', '希望 AI 秘書幫你記錄文字對話裡的什麼重點事項？'],
-  organize: ['整理分類', '例如：做成行事曆，依日期分類', '整理後的內容，該如何分類？'],
-  command: ['指令', '例如：說「秘書」就執行後面交辦的事', '你與秘書的暗號，說了馬上執行。例如：「秘書幫我⋯⋯」就會幫你馬上執行後面交辦的事項。只說暗號，會直接顯示這顆光球的介面。'],
+  record: ['記錄整理', '例如：記下跟行程有關的內容，做成行事曆，每晚十點整理', '希望 AI 秘書記下對話裡的什麼重點、整理時怎麼分類、每晚幾點整理（沒說就是晚上 9 點）。有這片拼圖，秘書才會記下內容並在每晚整理。'],
+  // Pieces saved before 記錄 and 整理分類 became one are shown under this name until the server folds them.
+  organize: ['整理分類', '', ''],
+  command: ['指令', '例如：說「秘書」就執行後面交辦的事', '你叫秘書做事的口令，說了馬上執行。例如：「秘書幫我⋯⋯」就會幫你馬上執行後面交辦的事項。只說指令，會直接顯示這顆光球的介面。'],
   push: ['定時提醒', '例如：每天早上 07:00 提醒我今天的行程', '在什麼時間，推播什麼特定內容。可以是一句固定的話（例如：每天早上八點提醒我喝水），或是記下來的資料（例如：每天早上提醒我今天的行程、待辦事項）。'],
   stats: ['統計', '例如：統計便當，每天 11:00 截止，每人以最後一次為準', '統計對話中的事件或數量，比如今天大家訂的便當清單數量。也可以請 AI 估算數值，比如每個人飲食的熱量（估算值僅供參考）。（只能用在群組）'],
   announce: ['公告', '例如：我說「發到群組：…」就發到這個群組', '從主對話要求秘書，把訊息發送到這個群組。（只能用在群組）'],
@@ -52,12 +53,15 @@ export function tray(ui, cur, state, on) {
     if (pick.value === 'run') {
       const row = h('div', { class: 'row' });
       for (const [type, [name, , help]] of Object.entries(TYPES)) {
+        if (!help) continue; // a piece type that can no longer be placed
         const b = h('button', { class: `piece s-${type}`, type: 'button' }, name);
         const held = hold(b, () => notice(`「${name}」是什麼`, help));
         b.addEventListener('click', () => !held() && on.add(type));
         row.append(b);
       }
-      return body.replaceChildren(h('p', {}, '點拼圖放到上面的平面；長按拼圖看說明。'), row);
+      const tpl = h('button', { class: 'btn3d ghost small', id: 'tpl-open', type: 'button' }, '📋 從模板開始');
+      tpl.addEventListener('click', () => templateSheet(ui, cur, state, on.placed));
+      return body.replaceChildren(h('p', {}, '點拼圖放到上面的平面；長按拼圖看說明。不知道怎麼拼，可以先選一個模板再改。'), row, tpl);
     }
     if (pick.value === 'face') {
       const row = h('div', { class: 'faces' });
@@ -131,10 +135,122 @@ export function addGroupHelp(ui, basicId, refresh) {
   sheet('新增群組', '官方帳號沒有辦法用連結自己加入群組，要由群組成員邀請它。', [['我綁定好了', refresh], ['先不用', null, 'ghost']], [h('ol', { class: 'steps' }, steps.map((t) => h('li', {}, t)))], true);
 }
 
+/**
+ * 五步檢查表, shown after 確認: what the whole orb will do, step by step (written by the server from
+ * the settings), then questions about what looks missing. `act` = { start(), answer(hint, text),
+ * accept(suggestion) }. Nothing is lit until the owner presses the first button.
+ */
+export function stepsSheet(ui, cur, r, act) {
+  const { h, sheet } = ui;
+  const cannot = /做不到/.test(r.note || '');
+  const close = (el) => el.closest('.scrim')?.remove();
+  const steps = h(
+    'ol',
+    { class: 'steps5' },
+    (r.steps ?? []).map((s) => h('li', {}, h('b', {}, s.title), h('ul', {}, s.lines.map((l) => h('li', {}, l))))),
+  );
+  const asks = (r.hints ?? []).map((hint) => {
+    const input = h('input', { class: 'late', maxlength: '120', placeholder: hint.example, 'aria-label': hint.ask }); // not focused on open: the steps are read first
+    const go = h('button', { class: 'btn3d small', type: 'button' }, '補上');
+    go.addEventListener('click', () => input.value.trim() && (close(go), act.answer(hint, input.value.trim())));
+    return h('div', { class: 'hint' }, h('p', {}, hint.ask), h('div', { class: 'hint-row' }, input, go));
+  });
+  const ideas = (r.proposal?.suggest ?? []).map((sug) => {
+    const go = h('button', { class: 'btn3d small', type: 'button' }, '加上');
+    go.addEventListener('click', () => (close(go), act.accept(sug)));
+    return h('div', { class: 'hint' }, h('p', {}, `AI 建議加一片「${TYPES[sug.type][0]}」：${sug.text}`), h('div', { class: 'hint-row' }, go));
+  });
+  const more = asks.length + ideas.length;
+  sheet(
+    cannot ? '整理好了，但有做不到的部分' : '請確認這五步',
+    cannot ? null : '這是這顆光球會做的事，由設定直接整理出來。每一步都對了再啟動。',
+    [
+      [cur.on ? '都正確，更新光球' : '都正確，啟動光球', act.start],
+      ['再調整', null, 'ghost'],
+    ],
+    [
+      cannot ? h('div', { class: 'issue' }, r.note) : null,
+      steps,
+      !cannot && r.note ? h('p', { class: 'ai-note' }, r.note) : null,
+      more ? h('p', { class: 'hint-title' }, '要不要補上？（不補也可以啟動）') : null,
+      ...asks,
+      ...ideas,
+    ],
+    true,
+  );
+}
+
+/**
+ * 模板: ready-made sets of pieces (from the server). Picking one replaces what is on the orb,
+ * after asking when the orb is not empty. The pieces arrive with their settings, so no AI is used.
+ */
+export function templateSheet(ui, cur, state, placed) {
+  const { h, sheet, server } = ui;
+  const place = async (t) => {
+    if (!(await server('orb_template', { slot: cur.slot, id: t.id }, '放上拼圖…'))) return;
+    placed(t);
+  };
+  const list = h(
+    'div',
+    { class: 'tpls' },
+    (state.templates ?? []).map((t) => {
+      const b = h(
+        'button',
+        { class: 'tpl', type: 'button' },
+        h('b', {}, t.name, h('i', {}, t.where === 'me' ? '個人對話' : '群組')),
+        h('small', {}, t.blurb),
+        h('span', {}, t.pieces.map((p) => TYPES[p.type][0]).join('・')),
+      );
+      b.addEventListener('click', () => {
+        b.closest('.scrim')?.remove();
+        if (!cur.pieces.length) return place(t);
+        sheet(`換成「${t.name}」？`, '這顆光球目前的拼圖會被模板取代，光球會先關閉，等你看過再啟動。', [['取代', () => place(t)], ['取消', null, 'ghost']], [], true);
+      });
+      return b;
+    }),
+  );
+  sheet('從模板開始', '選一個最接近的，放好之後每片拼圖都可以再改。模板本身不用 AI 額度。', [['取消', null, 'ghost']], [list]);
+}
+
+/**
+ * 對話對象: an orb may serve several conversations, and a conversation may have several orbs.
+ * `changed()` marks the orb edited; `refresh()` reads the group list again.
+ */
+export function targetPicker(ui, cur, state, targets, changed, refresh) {
+  const { h, sheet } = ui;
+  const btn = h('button', { id: 'orb-target', type: 'button', 'aria-haspopup': 'dialog' });
+  const draw = () => (btn.textContent = cur.targets.map((id) => targets().find((t) => t.id === id)?.name).filter(Boolean).join('、') || '請選擇…');
+  const open = () => {
+    const list = h(
+      'div',
+      { class: 'checks' },
+      targets().map((t) => {
+        const others = state.orbs.filter((o) => o.slot !== cur.slot && o.slot <= 3 && (o.targets ?? [o.target]).includes(t.id)).map((o) => o.name);
+        const box = h('input', { type: 'checkbox', value: t.id });
+        box.checked = cur.targets.includes(t.id);
+        return h('label', {}, box, h('span', {}, t.name, others.length ? h('small', {}, `${others.join('、')}也在這個對話`) : null));
+      }),
+    );
+    sheet('對話對象（可複選）', '這顆光球的拼圖會在每個勾選的對話運作。「統計」「公告」只在群組運作；「學習」「卜卦」只在個人對話運作。', [
+      ['好了', () => {
+        cur.targets = [...list.querySelectorAll('input:checked')].map((i) => i.value);
+        cur.target = cur.targets[0] ?? '';
+        changed();
+        draw();
+      }],
+      ['＋ 新增群組', () => addGroupHelp(ui, window.OAW?.basicId, async () => (await refresh()) && open()), 'ghost'],
+      ['取消', null, 'ghost'],
+    ], [list]);
+  };
+  btn.addEventListener('click', open);
+  draw();
+  return btn;
+}
+
 /** Long-press on an orb: say in plain words what it should do, or switch it on and off. */
 export function adjustSheet(ui, o, act) {
   const { h, sheet } = ui;
-  const ready = o.pieces.length && o.target && o.pieces.every((p) => p.params);
+  const ready = o.pieces.length && (o.targets?.length || o.target) && o.pieces.every((p) => p.params);
   const ta = h('textarea', {
     id: 'adjust-text',
     rows: '3',
@@ -199,10 +315,11 @@ export function doesList(h, orb, real = {}) {
 export function doingCard(h, orbs, targetName, real) {
   const lit = orbs.filter((o) => o.on && o.pieces.length);
   if (!lit.length) return null;
+  // Folded by default: the list is long, and the orbs and the mascot come first.
   return h(
-    'div',
+    'details',
     { class: 'doing' },
-    h('p', { class: 'doing-title' }, '目前開啟的功能'),
+    h('summary', { class: 'doing-title' }, `目前開啟的功能（${lit.length} 顆光球）`),
     lit.map((o) => h('div', { class: 'doing-orb' }, h('b', {}, `${o.name}・${targetName(o) || '未指定對話'}`), doesList(h, o, real?.[o.slot]))),
   );
 }

@@ -52,8 +52,8 @@ import {
   takePending,
   upsertMember,
 } from '../_shared/store.ts';
-import { ownerCommand, ownerFile } from '../_shared/files.ts';
-import { studyPostback } from '../_shared/study.ts';
+import { cheerPostback, ownerCommand, ownerFile, ownerPostback } from '../_shared/files.ts';
+
 import { nightAnswer } from '../_shared/daily.ts';
 
 /** Aprico app API: '' = secretary reply, 'design' = config edit, 'settings' = owner message. */
@@ -71,13 +71,14 @@ async function aprico(route: '' | 'design' | 'settings' | 'unlock', body: unknow
 }
 
 const lineToken = () => statelessToken(env('LINE_MSG_ID'), env('LINE_MSG_SECRET'));
-const RECORDED = '今晚會幫你整理成行程、帳務和待辦。';
+const RECORDED = '今晚會幫你整理成行程、帳務和待辦。想現在就整理，回我「整理」。';
 
 /**
  * Groups: the owner says 綁定群組 once; after that every text line is kept for the nightly
  * digest, and anyone there can call the AI with the call word (groups.ts).
  */
 async function handleGroup(event: any, line: ReturnType<typeof lineClient>) {
+  if (event.type === 'postback') return void (await cheerPostback(String(event.postback?.data ?? ''), loadOrbs).then((m) => m && line.reply(event.replyToken, m)).catch(() => {}));
   if (event.type !== 'message' || event.message?.type !== 'text') return;
   const groupId: string = event.source.groupId ?? event.source.roomId ?? '';
   const userId: string = event.source.userId ?? '';
@@ -159,7 +160,7 @@ async function handle(event: any, line: ReturnType<typeof lineClient>) {
         return void (await reply(noticeCard('沒有送出', sendErrorText((e as Error).message))));
       }
     }
-    const study = ownerNow === userId ? await studyPostback(data) : null;
+    const study = ownerNow === userId ? await ownerPostback(data, userId) : null;
     if (study) return void (await reply(...study));
     const announce = ownerNow === userId ? await announcePostback(data, userId) : null;
     if (announce) return void (await reply(announce));
@@ -174,7 +175,7 @@ async function handle(event: any, line: ReturnType<typeof lineClient>) {
       return void (await reply(
         noticeCard(
           ok ? '📝 已加入今晚整理' : '找不到這則訊息',
-          ok ? '晚上會和其他紀錄一起整理。' : '可能已超過 30 天。',
+          ok ? '晚上會和其他紀錄一起整理。' : '可能已超過 15 天。',
         ),
       ));
     }
@@ -187,7 +188,7 @@ async function handle(event: any, line: ReturnType<typeof lineClient>) {
     return;
   }
   // Files from the owner: study material (學習資料) or exported chats (適合功能); see files.ts.
-  if (event.type === 'message' && event.message?.type === 'file') {
+  if (event.type === 'message' && ['file', 'image'].includes(event.message?.type)) {
     if ((await ownerId()) !== userId) return;
     const card = await ownerFile(event.message, await lineToken());
     return void (card && (await reply(card)));
@@ -243,7 +244,7 @@ async function handle(event: any, line: ReturnType<typeof lineClient>) {
   // 「發到群組：…」: an announcement to a bound group, confirmed before it is sent.
   if (
     owner === userId &&
-    /^發到/.test(event.message.text.trim()) &&
+    /^(發到|跨組公告)/.test(event.message.text.trim()) &&
     (await ownerGroupSend(
       event.message.text,
       userId,
